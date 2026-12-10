@@ -1,0 +1,723 @@
+<?php
+ini_set('display_errors', '0');
+header('Content-Type: text/plain; charset=UTF-8');
+
+try {
+    require_once 'conexion.php';
+    require_once 'mailer_rama.php';
+
+    if ($_SERVER['REQUEST_METHOD'] !== 'POST' || !isset($_POST['id_pago'])) {
+        exit('Solicitud inválida.');
+    }
+
+    function rama_pdf_winansi(string $txt): string {
+        if (function_exists('iconv')) {
+            $conv = @iconv('UTF-8', 'Windows-1252//TRANSLIT//IGNORE', $txt);
+            if ($conv !== false) {
+                $txt = $conv;
+            }
+        } else {
+            $map = [
+                'á' => "\xe1", 'é' => "\xe9", 'í' => "\xed", 'ó' => "\xf3", 'ú' => "\xfa",
+                'Á' => "\xc1", 'É' => "\xc9", 'Í' => "\xcd", 'Ó' => "\xd3", 'Ú' => "\xda",
+                'ñ' => "\xf1", 'Ñ' => "\xd1", 'ü' => "\xfc", 'Ü' => "\xdc", '·' => "\xb7", '×' => "\xd7"
+            ];
+            $txt = strtr($txt, $map);
+        }
+        return str_replace(['\\', '(', ')'], ['\\\\', '\\(', '\\)'], $txt);
+    }
+
+    function rama_pdf_preparar_imagen(string $path): ?array {
+        if ($path === '' || !file_exists($path)) {
+            return null;
+        }
+        $raw = @file_get_contents($path);
+        if ($raw === false || strlen($raw) < 24) {
+            return null;
+        }
+
+        // 1. Si GD está activo, convertir PNG/JPG/WEBP a JPEG RGB sobre fondo blanco
+        if (function_exists('imagecreatefromstring') && function_exists('imagejpeg')) {
+            $src = @imagecreatefromstring($raw);
+            if ($src !== false) {
+                $origW = imagesx($src);
+                $origH = imagesy($src);
+                if ($origW > 0 && $origH > 0) {
+                    $box = 160;
+                    $dst = imagecreatetruecolor($box, $box);
+                    $white = imagecolorallocate($dst, 255, 255, 255);
+                    imagefill($dst, 0, 0, $white);
+
+                    $scale = min($box / $origW, $box / $origH);
+                    $newW  = max(1, (int)round($origW * $scale));
+                    $newH  = max(1, (int)round($origH * $scale));
+                    $offX  = (int)floor(($box - $newW) / 2);
+                    $offY  = (int)floor(($box - $newH) / 2);
+
+                    imagecopyresampled($dst, $src, $offX, $offY, 0, 0, $newW, $newH, $origW, $origH);
+                    ob_start();
+                    imagejpeg($dst, null, 90);
+                    $jpgBytes = (string)ob_get_clean();
+                    imagedestroy($src);
+                    imagedestroy($dst);
+
+                    if ($jpgBytes !== '') {
+                        return [
+                            'w'      => $box,
+                            'h'      => $box,
+                            'filter' => '/DCTDecode',
+                            'data'   => $jpgBytes
+                        ];
+                    }
+                } else {
+                    imagedestroy($src);
+                }
+            }
+        }
+
+        // 2. Respaldo nativo JPEG (sin depender de GD)
+        if (substr($raw, 0, 2) === "\xFF\xD8") {
+            $len = strlen($raw);
+            $pos = 2;
+            while ($pos + 9 < $len) {
+                if (ord($raw[$pos]) !== 0xFF) {
+                    break;
+                }
+                $marker = ord($raw[$pos + 1]);
+                if ($marker === 0xD8 || $marker === 0xD9 || $marker === 0x01 || ($marker >= 0xD0 && $marker <= 0xD7)) {
+                    $pos += 2;
+                    continue;
+                }
+                $segLen = unpack('n', substr($raw, $pos + 2, 2))[1];
+                if ($marker === 0xC0 || $marker === 0xC1 || $marker === 0xC2) {
+                    $h = unpack('n', substr($raw, $pos + 5, 2))[1];
+                    $w = unpack('n', substr($raw, $pos + 7, 2))[1];
+                    if ($w > 0 && $h > 0) {
+                        return [
+                            'w'      => $w,
+                            'h'      => $h,
+                            'filter' => '/DCTDecode',
+                            'data'   => $raw
+                        ];
+                    }
+                }
+                $pos += 2 + $segLen;
+            }
+        }
+
+        // 3. Respaldo nativo PNG usando zlib integrado en PHP
+        if (substr($raw, 0, 8) === "\x89PNG\r\n\x1a\n" && function_exists('gzuncompress') && function_exists('gzcompress')) {
+            $len       = strlen($raw);
+            $pos       = 8;
+            $w         = 0;
+            $h         = 0;
+            $bitDepth  = 0;
+            $colorType = 0;
+            $plte      = [];
+            $trns      = [];
+            $idat      = '';
+
+            while ($pos + 12 <= $len) {
+                $chunkLen  = unpack('N', substr($raw, $pos, 4))[1];
+                $chunkType = substr($raw, $pos + 4, 4);
+                $chunkData = substr($raw, $pos + 8, $chunkLen);
+                $pos += 12 + $chunkLen;
+
+                if ($chunkType === 'IHDR' && strlen($chunkData) >= 13) {
+                    $w         = unpack('N', substr($chunkData, 0, 4))[1];
+                    $h         = unpack('N', substr($chunkData, 4, 4))[1];
+                    $bitDepth  = ord($chunkData[8]);
+                    $colorType = ord($chunkData[9]);
+                } elseif ($chunkType === 'PLTE') {
+                    for ($i = 0; $i + 2 < strlen($chunkData); $i += 3) {
+                        $plte[] = [ord($chunkData[$i]), ord($chunkData[$i + 1]), ord($chunkData[$i + 2])];
+                    }
+                } elseif ($chunkType === 'tRNS') {
+                    for ($i = 0; $i < strlen($chunkData); $i++) {
+                        $trns[$i] = ord($chunkData[$i]);
+                    }
+                } elseif ($chunkType === 'IDAT') {
+                    $idat .= $chunkData;
+                } elseif ($chunkType === 'IEND') {
+                    break;
+                }
+            }
+
+            if ($w > 0 && $h > 0 && $bitDepth === 8 && $idat !== '') {
+                $inflated = @gzuncompress($idat);
+                if ($inflated !== false) {
+                    $channelsMap = [0 => 1, 2 => 3, 3 => 1, 4 => 2, 6 => 4];
+                    if (isset($channelsMap[$colorType])) {
+                        $bpp    = $channelsMap[$colorType];
+                        $stride = $w * $bpp;
+                        $prev   = array_fill(0, $stride, 0);
+                        $rgbOut = '';
+                        $offset = 0;
+
+                        for ($y = 0; $y < $h; $y++) {
+                            if ($offset + 1 + $stride > strlen($inflated)) {
+                                break;
+                            }
+                            $fType = ord($inflated[$offset]);
+                            $offset++;
+                            $curr = array_fill(0, $stride, 0);
+
+                            for ($i = 0; $i < $stride; $i++) {
+                                $xByte = ord($inflated[$offset + $i]);
+                                $a = ($i >= $bpp) ? $curr[$i - $bpp] : 0;
+                                $b = $prev[$i];
+                                $c = ($i >= $bpp) ? $prev[$i - $bpp] : 0;
+
+                                if ($fType === 0) {
+                                    $val = $xByte;
+                                } elseif ($fType === 1) {
+                                    $val = ($xByte + $a) & 0xFF;
+                                } elseif ($fType === 2) {
+                                    $val = ($xByte + $b) & 0xFF;
+                                } elseif ($fType === 3) {
+                                    $val = ($xByte + (($a + $b) >> 1)) & 0xFF;
+                                } else {
+                                    $p  = $a + $b - $c;
+                                    $pa = abs($p - $a);
+                                    $pb = abs($p - $b);
+                                    $pc = abs($p - $c);
+                                    $pr = ($pa <= $pb && $pa <= $pc) ? $a : (($pb <= $pc) ? $b : $c);
+                                    $val = ($xByte + $pr) & 0xFF;
+                                }
+                                $curr[$i] = $val;
+                            }
+                            $offset += $stride;
+
+                            for ($x = 0; $x < $w; $x++) {
+                                $pIdx = $x * $bpp;
+                                if ($colorType === 6) {
+                                    $a = $curr[$pIdx + 3];
+                                    $r = (int)(($curr[$pIdx] * $a + 255 * (255 - $a)) / 255);
+                                    $g = (int)(($curr[$pIdx + 1] * $a + 255 * (255 - $a)) / 255);
+                                    $b = (int)(($curr[$pIdx + 2] * $a + 255 * (255 - $a)) / 255);
+                                } elseif ($colorType === 2) {
+                                    $r = $curr[$pIdx];
+                                    $g = $curr[$pIdx + 1];
+                                    $b = $curr[$pIdx + 2];
+                                } elseif ($colorType === 4) {
+                                    $a = $curr[$pIdx + 1];
+                                    $v = (int)(($curr[$pIdx] * $a + 255 * (255 - $a)) / 255);
+                                    $r = $g = $b = $v;
+                                } elseif ($colorType === 0) {
+                                    $r = $g = $b = $curr[$pIdx];
+                                } else {
+                                    $idx = $curr[$pIdx];
+                                    $rgb = $plte[$idx] ?? [255, 255, 255];
+                                    $a   = $trns[$idx] ?? 255;
+                                    $r   = (int)(($rgb[0] * $a + 255 * (255 - $a)) / 255);
+                                    $g   = (int)(($rgb[1] * $a + 255 * (255 - $a)) / 255);
+                                    $b   = (int)(($rgb[2] * $a + 255 * (255 - $a)) / 255);
+                                }
+                                $rgbOut .= chr($r) . chr($g) . chr($b);
+                            }
+                            $prev = $curr;
+                        }
+
+                        $compressed = @gzcompress($rgbOut, 6);
+                        if ($compressed !== false && strlen($rgbOut) === $w * $h * 3) {
+                            return [
+                                'w'      => $w,
+                                'h'      => $h,
+                                'filter' => '/FlateDecode',
+                                'data'   => $compressed
+                            ];
+                        }
+                    }
+                }
+            }
+        }
+
+        return null;
+    }
+
+    function rama_generar_pdf_detallado(array $d): string {
+        $imgRed = !empty($d['logo_red_file']) ? rama_pdf_preparar_imagen((string)$d['logo_red_file']) : null;
+        $imgApp = !empty($d['logo_app_file']) ? rama_pdf_preparar_imagen((string)$d['logo_app_file']) : null;
+
+        $cmds = [];
+
+        // Encabezado oscuro superior
+        $cmds[] = "0.06 0.09 0.16 rg";
+        $cmds[] = "40 702 532 66 re f";
+        $cmds[] = "0.05 0.65 0.91 rg";
+        $cmds[] = "40 698 532 4 re f";
+
+        $xTitulo = 55;
+        if ($imgRed !== null) {
+            // Marco blanco para el logo de la red/nodo a la izquierda
+            $cmds[] = "1 1 1 rg";
+            $cmds[] = "52 711 48 48 re f";
+            $cmds[] = "q 44 0 0 44 54 713 cm /ImRed Do Q";
+            $xTitulo = 110;
+        }
+
+        if ($imgApp !== null) {
+            // Marco blanco para el logo oficial de la aplicación a la derecha
+            $cmds[] = "1 1 1 rg";
+            $cmds[] = "512 711 48 48 re f";
+            $cmds[] = "q 44 0 0 44 514 713 cm /ImApp Do Q";
+        }
+
+        $tituloFont = (strlen($d['nodo']) > 24) ? '11.5' : '14';
+        $cmds[] = "1 1 1 rg";
+        $cmds[] = "BT /F2 {$tituloFont} Tf {$xTitulo} 741 Td (" . rama_pdf_winansi($d['nodo']) . ") Tj ET";
+        $cmds[] = "0.80 0.85 0.92 rg";
+        $cmds[] = "BT /F1 9 Tf {$xTitulo} 723 Td (" . rama_pdf_winansi('Comprobante Detallado de Aportación Solidaria') . ") Tj ET";
+
+        $xFolio = ($imgApp !== null) ? 368 : 430;
+        $cmds[] = "0.22 0.74 0.97 rg";
+        $cmds[] = "BT /F2 10.5 Tf {$xFolio} 741 Td (" . rama_pdf_winansi('FOLIO: ' . $d['folio']) . ") Tj ET";
+        $cmds[] = "1 1 1 rg";
+        $cmds[] = "BT /F1 9 Tf {$xFolio} 723 Td (" . rama_pdf_winansi('Fecha: ' . $d['fecha_pago']) . ") Tj ET";
+
+        // Datos del integrante y ciclo
+        $cmds[] = "0.97 0.98 0.99 rg";
+        $cmds[] = "0.80 0.84 0.88 RG";
+        $cmds[] = "40 592 532 92 re B";
+
+        $cmds[] = "0.01 0.41 0.63 rg";
+        $cmds[] = "BT /F2 10 Tf 55 667 Td (" . rama_pdf_winansi('DATOS DEL INTEGRANTE Y CICLO') . ") Tj ET";
+
+        $cmds[] = "0.12 0.16 0.23 rg";
+        $cmds[] = "BT /F2 9.5 Tf 55 647 Td (" . rama_pdf_winansi('Integrante: ') . ") Tj /F1 9.5 Tf (" . rama_pdf_winansi($d['nombre']) . ") Tj ET";
+        $cmds[] = "BT /F2 9.5 Tf 330 647 Td (" . rama_pdf_winansi('Antena IP: ') . ") Tj /F1 9.5 Tf (" . rama_pdf_winansi($d['ip']) . ") Tj ET";
+
+        $cmds[] = "BT /F2 9.5 Tf 55 629 Td (" . rama_pdf_winansi('Periodo cubierto: ') . ") Tj /F1 9.5 Tf (" . rama_pdf_winansi($d['periodo']) . ") Tj ET";
+        $cmds[] = "BT /F2 9.5 Tf 330 629 Td (" . rama_pdf_winansi('Válido hasta: ') . ") Tj /F1 9.5 Tf (" . rama_pdf_winansi($d['proximo_cobro']) . ") Tj ET";
+
+        $cmds[] = "BT /F2 9.5 Tf 55 611 Td (" . rama_pdf_winansi('Correo: ') . ") Tj /F1 9.5 Tf (" . rama_pdf_winansi($d['email']) . ") Tj ET";
+        $cmds[] = "BT /F2 9.5 Tf 330 611 Td (" . rama_pdf_winansi('Consumo ciclo: ') . ") Tj /F1 9.5 Tf (" . rama_pdf_winansi($d['consumo']) . ") Tj ET";
+
+        // Tabla de desglose
+        $y = 552;
+        $cmds[] = "0.05 0.65 0.91 rg";
+        $cmds[] = "40 {$y} 532 24 re f";
+        $cmds[] = "1 1 1 rg";
+        $cmds[] = "BT /F2 10 Tf 55 " . ($y + 8) . " Td (" . rama_pdf_winansi('CONCEPTO DE APORTACIÓN') . ") Tj ET";
+        $cmds[] = "BT /F2 10 Tf 475 " . ($y + 8) . " Td (" . rama_pdf_winansi('IMPORTE') . ") Tj ET";
+
+        $y -= 26;
+        $cmds[] = "0.12 0.16 0.23 rg";
+        $cmds[] = "BT /F1 10 Tf 55 " . ($y + 7) . " Td (" . rama_pdf_winansi($d['concepto_base']) . ") Tj ET";
+        $cmds[] = "BT /F1 10 Tf 475 " . ($y + 7) . " Td (" . rama_pdf_winansi($d['subtotal_txt']) . ") Tj ET";
+        $cmds[] = "0.88 0.91 0.94 RG 40 {$y} m 572 {$y} l S";
+
+        if ($d['descuento_val'] > 0) {
+            $y -= 26;
+            $cmds[] = "0.72 0.11 0.11 rg";
+            $cmds[] = "BT /F1 10 Tf 55 " . ($y + 7) . " Td (" . rama_pdf_winansi($d['concepto_desc']) . ") Tj ET";
+            $cmds[] = "BT /F2 10 Tf 475 " . ($y + 7) . " Td (" . rama_pdf_winansi('- ' . $d['descuento_txt']) . ") Tj ET";
+            $cmds[] = "0.88 0.91 0.94 RG 40 {$y} m 572 {$y} l S";
+        }
+
+        if ($d['extra_val'] > 0) {
+            $y -= 26;
+            $cmds[] = "0.02 0.47 0.34 rg";
+            $cmds[] = "BT /F1 10 Tf 55 " . ($y + 7) . " Td (" . rama_pdf_winansi($d['concepto_extra']) . ") Tj ET";
+            $cmds[] = "BT /F2 10 Tf 475 " . ($y + 7) . " Td (" . rama_pdf_winansi('+ ' . $d['extra_txt']) . ") Tj ET";
+            $cmds[] = "0.88 0.91 0.94 RG 40 {$y} m 572 {$y} l S";
+        }
+
+        $y -= 32;
+        $cmds[] = "0.94 0.98 1.00 rg";
+        $cmds[] = "0.05 0.65 0.91 RG";
+        $cmds[] = "40 {$y} 532 28 re B";
+        $cmds[] = "0.06 0.09 0.16 rg";
+        $cmds[] = "BT /F2 11.5 Tf 55 " . ($y + 9) . " Td (" . rama_pdf_winansi('TOTAL APORTADO') . ") Tj ET";
+        $cmds[] = "0.01 0.41 0.63 rg";
+        $cmds[] = "BT /F2 11.5 Tf 465 " . ($y + 9) . " Td (" . rama_pdf_winansi($d['total_txt']) . ") Tj ET";
+
+        if ($d['notas'] !== '') {
+            $y -= 28;
+            $cmds[] = "0.35 0.35 0.35 rg";
+            $cmds[] = "BT /F1 9 Tf 55 " . ($y + 6) . " Td (" . rama_pdf_winansi('Notas: ' . $d['notas']) . ") Tj ET";
+        }
+
+        $y -= 34;
+        $cmds[] = "0.95 0.96 0.98 rg";
+        $cmds[] = "40 {$y} 532 24 re f";
+        $cmds[] = "0.20 0.25 0.33 rg";
+        $cmds[] = "BT /F2 9 Tf 55 " . ($y + 8) . " Td (" . rama_pdf_winansi($d['resumen_hist']) . ") Tj ET";
+
+        // Pie de comprobante sin líneas de firma
+        $y -= 28;
+        $cmds[] = "0.45 0.50 0.58 rg";
+        $cmds[] = "BT /F1 8.5 Tf 125 {$y} Td (" . rama_pdf_winansi('Comprobante emitido localmente mediante Sistema R.A.M.A. - Gracias por fortalecer la red.') . ") Tj ET";
+
+        $stream = implode("\n", $cmds);
+
+        $objs = [];
+        $objs[1] = "<< /Type /Catalog /Pages 2 0 R >>";
+        $objs[2] = "<< /Type /Pages /Kids [3 0 R] /Count 1 >>";
+
+        $xobjRefs = [];
+        $nextId = 7;
+        if ($imgRed !== null) {
+            $xobjRefs[] = "/ImRed {$nextId} 0 R";
+            $objs[$nextId] = "<< /Type /XObject /Subtype /Image /Width {$imgRed['w']} /Height {$imgRed['h']} /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter {$imgRed['filter']} /Length " . strlen($imgRed['data']) . " >>\nstream\n" . $imgRed['data'] . "\nendstream";
+            $nextId++;
+        }
+        if ($imgApp !== null) {
+            $xobjRefs[] = "/ImApp {$nextId} 0 R";
+            $objs[$nextId] = "<< /Type /XObject /Subtype /Image /Width {$imgApp['w']} /Height {$imgApp['h']} /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter {$imgApp['filter']} /Length " . strlen($imgApp['data']) . " >>\nstream\n" . $imgApp['data'] . "\nendstream";
+            $nextId++;
+        }
+
+        $xobjDict = (count($xobjRefs) > 0) ? (" /XObject << " . implode(' ', $xobjRefs) . " >>") : "";
+        $objs[3] = "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 4 0 R /F2 5 0 R >>{$xobjDict} >> /Contents 6 0 R >>";
+        $objs[4] = "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>";
+        $objs[5] = "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica-Bold /Encoding /WinAnsiEncoding >>";
+        $objs[6] = "<< /Length " . strlen($stream) . " >>\nstream\n" . $stream . "\nendstream";
+
+        ksort($objs);
+
+        $pdf = "%PDF-1.4\n";
+        $offsets = [0];
+        foreach ($objs as $idx => $content) {
+            $offsets[$idx] = strlen($pdf);
+            $pdf .= "{$idx} 0 obj\n{$content}\nendobj\n";
+        }
+        $xrefPos = strlen($pdf);
+        $pdf .= "xref\n0 " . (count($objs) + 1) . "\n";
+        $pdf .= "0000000000 65535 f \n";
+        for ($i = 1; $i <= count($objs); $i++) {
+            $pdf .= sprintf("%010d 00000 n \n", $offsets[$i]);
+        }
+        $pdf .= "trailer\n<< /Size " . (count($objs) + 1) . " /Root 1 0 R >>\nstartxref\n{$xrefPos}\n%%EOF";
+
+        return $pdf;
+    }
+
+    $colsHp = $pdo->query("PRAGMA table_info(historial_pagos)")->fetchAll(PDO::FETCH_COLUMN, 1);
+    $nuevasColsHp = [
+        'tarifa_base'      => 'REAL NOT NULL DEFAULT 0',
+        'meses_pagados'    => 'INTEGER NOT NULL DEFAULT 1',
+        'descuento'        => 'REAL NOT NULL DEFAULT 0',
+        'motivo_descuento' => "TEXT DEFAULT ''",
+        'aportacion_extra' => 'REAL NOT NULL DEFAULT 0',
+        'notas'            => "TEXT DEFAULT ''"
+    ];
+    foreach ($nuevasColsHp as $colName => $colDef) {
+        if (!in_array($colName, $colsHp, true)) {
+            $pdo->exec("ALTER TABLE historial_pagos ADD COLUMN {$colName} {$colDef}");
+        }
+    }
+
+    $id_pago = (int)$_POST['id_pago'];
+    $stmt = $pdo->prepare("
+        SELECT hp.*, c.id AS cid, c.nombre, c.ip_asignada, c.email, c.nodo_id, c.creado_en
+        FROM historial_pagos hp
+        JOIN clientes c ON hp.cliente_id = c.id
+        WHERE hp.id = :id
+    ");
+    $stmt->execute([':id' => $id_pago]);
+    $pago = $stmt->fetch(PDO::FETCH_ASSOC);
+
+    if (!$pago || empty($pago['email'])) {
+        exit('No se encontró el recibo o el usuario no tiene correo registrado.');
+    }
+
+    $stCfg = $pdo->prepare("SELECT valor FROM config_local WHERE clave = :c LIMIT 1");
+
+    $tipoNota = strtolower(trim((string)($_POST['tipo_nota'] ?? '')));
+    if (!in_array($tipoNota, ['simple', 'detallado'], true)) {
+        $stCfg->execute([':c' => 'tipo_nota_correo']);
+        $tipoGuardado = strtolower(trim((string)$stCfg->fetchColumn()));
+        $tipoNota = in_array($tipoGuardado, ['simple', 'detallado'], true) ? $tipoGuardado : 'simple';
+    }
+
+    $nombreNodo = '';
+    try {
+        $stCfg->execute([':c' => 'nombre_red_personalizado']);
+        $nombreNodo = trim((string)$stCfg->fetchColumn());
+    } catch (Throwable $e) {
+    }
+
+    try {
+        $tables = $pdo->query("SELECT name FROM sqlite_master WHERE type='table'")->fetchAll(PDO::FETCH_COLUMN);
+        if ($nombreNodo === '' && in_array('nodos', $tables, true)) {
+            $cols = $pdo->query("PRAGMA table_info(nodos)")->fetchAll(PDO::FETCH_COLUMN, 1);
+            $colNombre = null;
+            foreach (['nombre_nodo', 'nodo', 'nombre', 'alias', 'comunidad', 'descripcion', 'ip', 'host'] as $cand) {
+                if (in_array($cand, $cols, true)) {
+                    $colNombre = $cand;
+                    break;
+                }
+            }
+            if ($colNombre !== null) {
+                if (!empty($pago['nodo_id'])) {
+                    $stN = $pdo->prepare("SELECT {$colNombre} FROM nodos WHERE id = :nid LIMIT 1");
+                    $stN->execute([':nid' => (int)$pago['nodo_id']]);
+                    $nombreNodo = trim((string)$stN->fetchColumn());
+                }
+                if ($nombreNodo === '') {
+                    $nombreNodo = trim((string)$pdo->query("SELECT {$colNombre} FROM nodos ORDER BY id ASC LIMIT 1")->fetchColumn());
+                }
+            }
+        }
+        if ($nombreNodo === '' && in_array('ajustes', $tables, true)) {
+            $colsAj = $pdo->query("PRAGMA table_info(ajustes)")->fetchAll(PDO::FETCH_COLUMN, 1);
+            foreach (['nombre_red', 'nombre_nodo', 'nombre', 'comunidad'] as $candAj) {
+                if (in_array($candAj, $colsAj, true)) {
+                    $valAj = trim((string)$pdo->query("SELECT {$candAj} FROM ajustes WHERE id = 1")->fetchColumn());
+                    if ($valAj !== '') {
+                        $nombreNodo = $valAj;
+                        break;
+                    }
+                }
+            }
+        }
+    } catch (Throwable $e) {
+    }
+
+    if ($nombreNodo === '') {
+        $nombreNodo = 'Red Comunitaria';
+    }
+
+    $stCfg->execute([':c' => 'smtp_user']);
+    $smtpUser = trim((string)$stCfg->fetchColumn());
+
+    $stCfg->execute([':c' => 'smtp_pass']);
+    $rawPass = (string)$stCfg->fetchColumn();
+    $smtpPass = function_exists('rama_descifrar') ? trim((string)rama_descifrar($rawPass)) : trim($rawPass);
+
+    $stCfg->execute([':c' => 'smtp_from']);
+    $smtpFromGuardado = trim((string)$stCfg->fetchColumn());
+
+    $remitente = ($smtpFromGuardado !== '' && stripos($smtpFromGuardado, 'R.A.M.A.') === false)
+        ? $smtpFromGuardado
+        : $nombreNodo;
+
+    if ($smtpUser === '' || $smtpPass === '') {
+        exit('Configura primero tu cuenta Gmail y Contraseña de Aplicación en el botón "Correo SMTP" de la barra superior.');
+    }
+
+    $inlineImage   = null;
+    $pdfAttachment = null;
+
+    if ($tipoNota === 'detallado') {
+        $montoPagado     = (float)$pago['monto_pagado'];
+        $mesesPagados    = max(1, (int)($pago['meses_pagados'] ?? 1));
+        $descuento       = (float)($pago['descuento'] ?? 0);
+        $motivoDesc      = trim((string)($pago['motivo_descuento'] ?? ''));
+        $aportacionExtra = (float)($pago['aportacion_extra'] ?? 0);
+        $notas           = trim((string)($pago['notas'] ?? ''));
+        $tarifaBase      = (float)($pago['tarifa_base'] ?? 0);
+
+        if ($tarifaBase <= 0) {
+            $tarifaBase = round(($montoPagado + $descuento - $aportacionExtra) / $mesesPagados, 2);
+            if ($tarifaBase < 0) {
+                $tarifaBase = $montoPagado;
+            }
+        }
+        $subtotalBase = round($tarifaBase * $mesesPagados, 2);
+        $subidaGb     = (float)($pago['consumo_subida_gb'] ?? 0);
+        $bajadaGb     = (float)($pago['consumo_bajada_gb'] ?? 0);
+        $totalGb      = round($subidaGb + $bajadaGb, 3);
+        $folioStr     = '#COMP-' . str_pad((string)$pago['id'], 4, '0', STR_PAD_LEFT);
+
+        $stSum = $pdo->prepare("
+            SELECT COUNT(*) AS total_aportes,
+                   COALESCE(SUM(monto_pagado), 0) AS suma_pagada
+            FROM historial_pagos
+            WHERE cliente_id = :cid
+        ");
+        $stSum->execute([':cid' => (int)$pago['cid']]);
+        $resumenHist = $stSum->fetch(PDO::FETCH_ASSOC);
+
+        $stCfg->execute([':c' => 'logo_red_path']);
+        $logoRedRel  = trim((string)$stCfg->fetchColumn());
+        $logoRedFull = '';
+        $logoHtml    = '';
+        if ($logoRedRel !== '') {
+            $candRed = __DIR__ . DIRECTORY_SEPARATOR . str_replace(['/', '\\'], DIRECTORY_SEPARATOR, $logoRedRel);
+            if (file_exists($candRed)) {
+                $logoRedFull = $candRed;
+                $ext  = strtolower(pathinfo($logoRedFull, PATHINFO_EXTENSION));
+                $mime = ($ext === 'jpg' || $ext === 'jpeg') ? 'image/jpeg' : (($ext === 'webp') ? 'image/webp' : 'image/png');
+                $inlineImage = [
+                    'path' => $logoRedFull,
+                    'cid'  => 'logo_nodo',
+                    'mime' => $mime,
+                    'name' => basename($logoRedFull)
+                ];
+                $logoHtml = "<img src='cid:logo_nodo' alt='Logo Nodo' style='width:58px; height:58px; border-radius:10px; background:#fff; padding:4px; object-fit:contain; display:block; margin:0 auto 8px auto;'>";
+            }
+        }
+
+        $logoAppFull = '';
+        $candApp = __DIR__ . DIRECTORY_SEPARATOR . 'img' . DIRECTORY_SEPARATOR . 'logo_rama.png';
+        if (file_exists($candApp)) {
+            $logoAppFull = $candApp;
+        }
+
+        $filaDescuento = '';
+        if ($descuento > 0) {
+            $txtMotivo = $motivoDesc !== '' ? ' (' . htmlspecialchars($motivoDesc) . ')' : '';
+            $filaDescuento = "
+                <tr>
+                    <td style='padding:8px 10px; border-bottom:1px solid #e2e8f0; color:#b91c1c;'>Descuento aplicado{$txtMotivo}</td>
+                    <td style='padding:8px 10px; border-bottom:1px solid #e2e8f0; text-align:right; color:#b91c1c; font-weight:bold;'>- $" . number_format($descuento, 2) . "</td>
+                </tr>";
+        }
+
+        $filaExtra = '';
+        if ($aportacionExtra > 0) {
+            $txtExtra = $notas !== '' ? ' (' . htmlspecialchars($notas) . ')' : '';
+            $filaExtra = "
+                <tr>
+                    <td style='padding:8px 10px; border-bottom:1px solid #e2e8f0; color:#047857;'>Aportación solidaria adicional{$txtExtra}</td>
+                    <td style='padding:8px 10px; border-bottom:1px solid #e2e8f0; text-align:right; color:#047857; font-weight:bold;'>+ $" . number_format($aportacionExtra, 2) . "</td>
+                </tr>";
+        }
+
+        $bloqueNotas = '';
+        if ($notas !== '' && $aportacionExtra <= 0) {
+            $bloqueNotas = "
+                <div style='background:#fffbeb; border:1px solid #fde68a; border-radius:6px; padding:10px 12px; font-size:12.5px; color:#92400e; margin-top:12px;'>
+                    <strong>Observaciones:</strong> " . htmlspecialchars($notas) . "
+                </div>";
+        }
+
+        $htmlBody = "
+            <div style='font-family: Arial, sans-serif; color: #1e293b; max-width: 600px; margin: 0 auto; border: 1px solid #cbd5e1; border-radius: 10px; overflow: hidden; background:#ffffff;'>
+                <div style='background: #0f172a; color: #ffffff; padding: 20px; text-align: center; border-bottom: 4px solid #0ea5e9;'>
+                    {$logoHtml}
+                    <h2 style='margin:0; font-size:20px;'>" . htmlspecialchars($nombreNodo) . "</h2>
+                    <div style='font-size:12px; color:#94a3b8; margin-top:4px;'>Comprobante Detallado de Aportación Solidaria · Folio {$folioStr}</div>
+                </div>
+
+                <div style='padding: 22px;'>
+                    <table style='width:100%; border-collapse:collapse; font-size:13px; margin-bottom:16px; background:#f8fafc; border:1px solid #e2e8f0;'>
+                        <tr>
+                            <td style='padding:8px 12px; border-bottom:1px solid #e2e8f0;'><strong>Integrante:</strong> " . htmlspecialchars($pago['nombre']) . "</td>
+                            <td style='padding:8px 12px; border-bottom:1px solid #e2e8f0;'><strong>Antena IP:</strong> " . htmlspecialchars($pago['ip_asignada']) . "</td>
+                        </tr>
+                        <tr>
+                            <td style='padding:8px 12px; border-bottom:1px solid #e2e8f0;'><strong>Fecha de pago:</strong> " . htmlspecialchars($pago['fecha_pago']) . "</td>
+                            <td style='padding:8px 12px; border-bottom:1px solid #e2e8f0;'><strong>Válido hasta:</strong> <span style='color:#0284c7; font-weight:bold;'>" . htmlspecialchars($pago['proximo_cobro']) . "</span></td>
+                        </tr>
+                        <tr>
+                            <td style='padding:8px 12px;'><strong>Periodo cubierto:</strong> {$mesesPagados} " . ($mesesPagados === 1 ? 'mes' : 'meses') . "</td>
+                            <td style='padding:8px 12px;'><strong>Consumo ciclo:</strong> " . number_format($totalGb, 3) . " GB (Subida " . number_format($subidaGb, 2) . " / Bajada " . number_format($bajadaGb, 2) . ")</td>
+                        </tr>
+                    </table>
+
+                    <table style='width:100%; border-collapse:collapse; font-size:13.5px; border:1px solid #e2e8f0;'>
+                        <thead>
+                            <tr style='background:#0ea5e9; color:#ffffff;'>
+                                <th style='padding:9px 10px; text-align:left;'>Concepto</th>
+                                <th style='padding:9px 10px; text-align:right;'>Importe</th>
+                            </tr>
+                        </thead>
+                        <tbody>
+                            <tr>
+                                <td style='padding:8px 10px; border-bottom:1px solid #e2e8f0;'>Aportación mensual ($" . number_format($tarifaBase, 2) . " × {$mesesPagados} " . ($mesesPagados === 1 ? 'mes' : 'meses') . ")</td>
+                                <td style='padding:8px 10px; border-bottom:1px solid #e2e8f0; text-align:right;'>$" . number_format($subtotalBase, 2) . "</td>
+                            </tr>
+                            {$filaDescuento}
+                            {$filaExtra}
+                            <tr style='background:#f0f9ff; font-weight:bold; font-size:15px;'>
+                                <td style='padding:10px;'>TOTAL APORTADO</td>
+                                <td style='padding:10px; text-align:right; color:#0369a1;'>$" . number_format($montoPagado, 2) . " MXN</td>
+                            </tr>
+                        </tbody>
+                    </table>
+
+                    {$bloqueNotas}
+
+                    <div style='margin-top:16px; padding:10px 12px; background:#f1f5f9; border-radius:6px; font-size:12px; color:#475569;'>
+                        <strong>Historial en el nodo:</strong> " . (int)($resumenHist['total_aportes'] ?? 1) . " aportaciones registradas · Acumulado total: <strong>$" . number_format((float)($resumenHist['suma_pagada'] ?? $montoPagado), 2) . "</strong><br>
+                        <span style='color:#0284c7;'>Se adjunta este comprobante detallado en formato <strong>PDF</strong>.</span>
+                    </div>
+
+                    <p style='font-size:12px; color:#64748b; margin-top: 18px; text-align:center;'>Gracias por fortalecer la red comunitaria.</p>
+                </div>
+            </div>
+        ";
+
+        $pdfBytes = rama_generar_pdf_detallado([
+            'nodo'           => $nombreNodo,
+            'logo_red_file'  => $logoRedFull,
+            'logo_app_file'  => $logoAppFull,
+            'folio'          => $folioStr,
+            'fecha_pago'     => (string)$pago['fecha_pago'],
+            'nombre'         => (string)$pago['nombre'],
+            'ip'             => (string)$pago['ip_asignada'],
+            'periodo'        => $mesesPagados . ($mesesPagados === 1 ? ' mes (30 días)' : ' meses (' . ($mesesPagados * 30) . ' días)'),
+            'proximo_cobro'  => (string)$pago['proximo_cobro'],
+            'email'          => (string)$pago['email'],
+            'consumo'        => number_format($totalGb, 3) . ' GB (Subida ' . number_format($subidaGb, 2) . ' / Bajada ' . number_format($bajadaGb, 2) . ')',
+            'concepto_base'  => 'Aportación mensual ($' . number_format($tarifaBase, 2) . ' x ' . $mesesPagados . ($mesesPagados === 1 ? ' mes)' : ' meses)'),
+            'subtotal_txt'   => '$' . number_format($subtotalBase, 2),
+            'descuento_val'  => $descuento,
+            'concepto_desc'  => 'Descuento' . ($motivoDesc !== '' ? ' (' . $motivoDesc . ')' : ''),
+            'descuento_txt'  => '$' . number_format($descuento, 2),
+            'extra_val'      => $aportacionExtra,
+            'concepto_extra' => 'Aportación adicional' . ($notas !== '' ? ' (' . $notas . ')' : ''),
+            'extra_txt'      => '$' . number_format($aportacionExtra, 2),
+            'total_txt'      => '$' . number_format($montoPagado, 2) . ' MXN',
+            'notas'          => ($aportacionExtra <= 0 ? $notas : ''),
+            'resumen_hist'   => 'Historial del integrante: ' . (int)($resumenHist['total_aportes'] ?? 1) . ' aportaciones · Acumulado total: $' . number_format((float)($resumenHist['suma_pagada'] ?? $montoPagado), 2)
+        ]);
+
+        $pdfAttachment = [
+            'filename' => 'Comprobante_Detallado_COMP-' . str_pad((string)$pago['id'], 4, '0', STR_PAD_LEFT) . '.pdf',
+            'bytes'    => $pdfBytes
+        ];
+
+        $asuntoCorreo = 'Comprobante Detallado (PDF) ' . $folioStr . ' - ' . $remitente;
+    } else {
+        $htmlBody = "
+            <div style='font-family: Arial, sans-serif; color: #222; max-width: 520px; margin: 0 auto; border: 1px solid #ddd; border-radius: 8px; overflow: hidden;'>
+                <div style='background: #0ea5e9; color: #fff; padding: 16px; text-align: center;'>
+                    <h3 style='margin:0;'>" . htmlspecialchars($remitente) . "</h3>
+                </div>
+                <div style='padding: 20px;'>
+                    <p>Comprobante de aportación solidaria de internet residencial:</p>
+                    <ul style='line-height: 1.7;'>
+                        <li><strong>Nodo:</strong> " . htmlspecialchars($nombreNodo) . "</li>
+                        <li><strong>Ticket:</strong> #000" . (int)$pago['id'] . "</li>
+                        <li><strong>Integrante:</strong> " . htmlspecialchars($pago['nombre']) . "</li>
+                        <li><strong>Antena IP:</strong> " . htmlspecialchars($pago['ip_asignada']) . "</li>
+                        <li><strong>Fecha de pago:</strong> " . htmlspecialchars($pago['fecha_pago']) . "</li>
+                        <li><strong>Monto aportado:</strong> $" . number_format((float)$pago['monto_pagado'], 2) . "</li>
+                        <li><strong>Válido hasta:</strong> " . htmlspecialchars($pago['proximo_cobro']) . "</li>
+                    </ul>
+                    <p style='font-size:12px; color:#666; margin-top: 18px;'>Gracias por fortalecer la red comunitaria.</p>
+                </div>
+            </div>
+        ";
+        $asuntoCorreo = 'Comprobante de Aportación #000' . (int)$pago['id'] . ' - ' . $remitente;
+    }
+
+    $res = rama_enviar_correo_smtp(
+        'smtp.gmail.com',
+        587,
+        $smtpUser,
+        $smtpPass,
+        $remitente,
+        trim((string)$pago['email']),
+        (string)$pago['nombre'],
+        $asuntoCorreo,
+        $htmlBody,
+        $inlineImage,
+        $pdfAttachment
+    );
+
+    if ($res['ok']) {
+        if (function_exists('rama_auditar')) {
+            rama_auditar($pdo, 'RESIDENCIAL_EMAIL', "Recibo ({$tipoNota}) #000{$pago['id']} enviado a {$pago['email']}");
+        }
+        echo 'success';
+    } else {
+        echo $res['error'];
+    }
+} catch (Throwable $e) {
+    echo 'Error interno: ' . htmlspecialchars($e->getMessage());
+}

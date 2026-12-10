@@ -1,0 +1,25 @@
+# Bases de datos SQLite y respaldos locales/cifrados
+*.sqlite
+*.sqlite3
+*.db
+*.enc
+backups/
+respaldos/
+data/*.db
+
+# Configuraciones locales con contraseñas (MikroTik / SMTP)
+config.local.php
+.env
+settings.json
+
+# Binarios portátiles pesados de PHP (subirlos mejor en GitHub Releases)
+php/
+php-portable/
+*.zip
+*.7z
+
+# Compilados y archivos temporales de C# (Visual Studio)
+bin/
+obj/
+.vs/
+*.user
